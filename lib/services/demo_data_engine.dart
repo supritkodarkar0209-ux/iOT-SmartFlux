@@ -337,6 +337,76 @@ class DemoDataEngine {
     );
   }
 
+  int _customSeq = 1;
+
+  bool updateRoom(String roomId, {required String name, required String type}) {
+    final index = _rooms.indexWhere((r) => r.id == roomId);
+    if (index < 0) return false;
+    _rooms[index] = _rooms[index].copyWith(name: name.trim(), type: type.trim());
+    return true;
+  }
+
+  LoadModel? addLoad(
+    String roomId, {
+    required String name,
+    required LoadCategory category,
+    bool essential = false,
+    bool controllable = false,
+  }) {
+    final roomIndex = _rooms.indexWhere((r) => r.id == roomId);
+    if (roomIndex < 0) return null;
+    final room = _rooms[roomIndex];
+    final id = 'load-custom-${_customSeq++}';
+    final created = LoadModel(
+      id: id,
+      roomId: roomId,
+      name: name.trim(),
+      category: category,
+      essential: essential,
+      controllable: false,
+      state: LoadState.unavailable,
+      powerW: 0.0,
+      energyKwh: 0.0,
+      connected: room.connected,
+    );
+    _loads.add(created);
+    _rooms[roomIndex] = room.copyWith(loadIds: [...room.loadIds, id]);
+    return created;
+  }
+
+  bool updateLoad(
+    String loadId, {
+    required String name,
+    required LoadCategory category,
+    required bool essential,
+    required bool controllable,
+  }) {
+    final index = _loads.indexWhere((l) => l.id == loadId);
+    if (index < 0) return false;
+    final load = _loads[index];
+    _loads[index] = load.copyWith(
+      name: name.trim(),
+      category: category,
+      essential: essential,
+      controllable: controllable && load.relayChannel != null,
+    );
+    return true;
+  }
+
+  bool deleteLoad(String loadId) {
+    final index = _loads.indexWhere((l) => l.id == loadId);
+    if (index < 0) return false;
+    final removed = _loads.removeAt(index);
+    final roomIndex = _rooms.indexWhere((r) => r.id == removed.roomId);
+    if (roomIndex >= 0) {
+      final room = _rooms[roomIndex];
+      _rooms[roomIndex] = room.copyWith(
+        loadIds: room.loadIds.where((id) => id != loadId).toList(),
+      );
+    }
+    return true;
+  }
+
   List<RoomModel> get rooms => List.unmodifiable(_rooms);
 
   List<LoadModel> get loads => List.unmodifiable(_loads);

@@ -1,12 +1,13 @@
-
 import 'package:flutter/material.dart';
-import '../../core/enums/app_enums.dart';
+
 import '../../core/constants/app_colors.dart';
+import '../../core/enums/app_enums.dart';
 import '../../providers/app_provider.dart';
 import '../../widgets/common/app_header.dart';
 import '../../widgets/common/status_chip.dart';
 import '../../widgets/metric_cards/metric_card.dart';
 import '../../widgets/room_cards/room_card.dart';
+import '../../widgets/room_cards/room_edit_dialog.dart';
 
 class DashboardScreen extends StatelessWidget {
   final AppProvider provider;
@@ -16,19 +17,11 @@ class DashboardScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = provider.snapshot;
-    final connected =
-        s != null && s.backendConnected && !s.demoMode;
-
-    final readingsAvailable = connected &&
-        s.status != SystemStatus.offline;
+    final connected = s != null && s.backendConnected && !s.demoMode;
+    final readingsAvailable = connected && s.status != SystemStatus.offline;
 
     return RefreshIndicator(
-      onRefresh: () async {
-        // Repository polling refreshes the connection status.
-        await Future<void>.delayed(
-          const Duration(milliseconds: 400),
-        );
-      },
+      onRefresh: provider.refresh,
       child: ListView(
         padding: const EdgeInsets.only(bottom: 28),
         children: [
@@ -42,21 +35,26 @@ class DashboardScreen extends StatelessWidget {
             child: Wrap(
               spacing: 8,
               runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 if (s != null) StatusChip(status: s.status),
-                _ConnectionChip(connected: connected),
+                _ConnectionChip(
+                  connected: connected,
+                  hardwareConnected: s?.hardwareConnected,
+                  demoMode: s?.demoMode ?? false,
+                  persistsToBackend: provider.repository.persistsToBackend,
+                ),
               ],
             ),
           ),
 
-          if (!connected)
+          if (!connected && !(s?.demoMode ?? false))
             const Padding(
               padding: EdgeInsets.fromLTRB(20, 16, 20, 0),
               child: _OfflineNotice(),
             ),
 
-          if (connected &&
-              provider.alerts.any((a) => !a.read))
+          if (connected && provider.alerts.any((a) => !a.read))
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
               child: _AlertBanner(
@@ -81,11 +79,11 @@ class DashboardScreen extends StatelessWidget {
               builder: (context, constraints) {
                 final width = constraints.maxWidth;
                 final columns = width > 850 ? 4 : 2;
-                final itemWidth =
-                    (width - (columns - 1) * 12) / columns;
+                final itemWidth = (width - (columns - 1) * 12) / columns;
 
                 String readingValue(double? value, int decimals) {
-                  if (!readingsAvailable || value == null) {
+                  if ((!readingsAvailable && !(s?.demoMode ?? false)) ||
+                      value == null) {
                     return '—';
                   }
                   return value.toStringAsFixed(decimals);
@@ -118,7 +116,7 @@ class DashboardScreen extends StatelessWidget {
                     ),
                     MetricCard(
                       label: 'Energy',
-                      value: readingValue(s?.energyKwh, 2),
+                      value: readingValue(s?.energyKwh, 3),
                       unit: 'kWh',
                       icon: Icons.energy_savings_leaf,
                       accent: AppColors.energy,
@@ -148,7 +146,7 @@ class DashboardScreen extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  connected
+                  provider.rooms.isNotEmpty
                       ? '${provider.rooms.length} configured'
                       : 'Unavailable offline',
                   style: Theme.of(context).textTheme.bodySmall,
@@ -157,17 +155,21 @@ class DashboardScreen extends StatelessWidget {
             ),
           ),
 
-          if (connected && provider.rooms.isNotEmpty)
+          if (provider.rooms.isNotEmpty)
             SizedBox(
-              height: 220,
+              height: 196,
               child: ListView.separated(
                 padding: const EdgeInsets.symmetric(horizontal: 20),
                 scrollDirection: Axis.horizontal,
                 itemCount: provider.rooms.length,
-                separatorBuilder: (_, __) =>
-                    const SizedBox(width: 12),
-                itemBuilder: (_, index) =>
-                    RoomCard(room: provider.rooms[index]),
+                separatorBuilder: (_, __) => const SizedBox(width: 12),
+                itemBuilder: (_, index) {
+                  final room = provider.rooms[index];
+                  return RoomCard(
+                    room: room,
+                    onEdit: () => showRoomEditDialog(context, provider, room),
+                  );
+                },
               ),
             )
           else
@@ -193,7 +195,7 @@ class DashboardScreen extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: _OptimizationCard(
               provider: provider,
-              connected: connected,
+              connected: connected || (s?.demoMode ?? false),
             ),
           ),
         ],
@@ -204,18 +206,59 @@ class DashboardScreen extends StatelessWidget {
 
 class _ConnectionChip extends StatelessWidget {
   final bool connected;
+  final bool? hardwareConnected;
+  final bool demoMode;
+  final bool persistsToBackend;
 
-  const _ConnectionChip({required this.connected});
+  const _ConnectionChip({
+    required this.connected,
+    required this.hardwareConnected,
+    required this.demoMode,
+    required this.persistsToBackend,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Text(
-      connected ? 'ESP32 reachable' : 'Offline',
-      style: TextStyle(
-        fontSize: 12,
-        color: connected ? AppColors.success : AppColors.disabled,
-        fontWeight: FontWeight.w600,
-      ),
+    final String label;
+    final Color color;
+    if (demoMode) {
+      label = 'Demo mode';
+      color = AppColors.warning;
+    } else if (!connected) {
+      label = 'Not connected';
+      color = AppColors.critical;
+    } else if (hardwareConnected == false) {
+      label = 'ESP32 not connected';
+      color = AppColors.critical;
+    } else if (hardwareConnected == true) {
+      label = 'ESP32 connected';
+      color = AppColors.success;
+    } else if (persistsToBackend) {
+      label = 'Connected';
+      color = AppColors.success;
+    } else {
+      label = 'ESP32 connected';
+      color = AppColors.success;
+    }
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            color: color,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ],
     );
   }
 }
@@ -239,7 +282,7 @@ class _OfflineNotice extends StatelessWidget {
           SizedBox(width: 10),
           Expanded(
             child: Text(
-              'ESP32 is offline or sensor readings are unavailable. '
+              'ESP32 or backend server is offline or unreachable. '
               'Live measurements are not being displayed.',
             ),
           ),

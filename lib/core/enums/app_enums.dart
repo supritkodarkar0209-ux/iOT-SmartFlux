@@ -7,6 +7,7 @@ enum LoadCategory {
   nonEssential,
   lighting,
   motor,
+  fan,
   appliance,
   hvac,
   other,
@@ -56,9 +57,11 @@ extension LoadCategoryX on LoadCategory {
       case LoadCategory.nonEssential:
         return 'Non-Essential';
       case LoadCategory.lighting:
-        return 'Lighting';
+        return 'LED / Lighting';
       case LoadCategory.motor:
         return 'Motor';
+      case LoadCategory.fan:
+        return 'Fan';
       case LoadCategory.appliance:
         return 'Appliance';
       case LoadCategory.hvac:
@@ -66,6 +69,20 @@ extension LoadCategoryX on LoadCategory {
       case LoadCategory.other:
         return 'Other';
     }
+  }
+
+  static LoadCategory fromName(String? raw) {
+    final value = (raw ?? '').trim().toLowerCase();
+    return switch (value) {
+      'essential' => LoadCategory.essential,
+      'nonessential' || 'non-essential' => LoadCategory.nonEssential,
+      'lighting' || 'led' || 'light' => LoadCategory.lighting,
+      'motor' => LoadCategory.motor,
+      'fan' => LoadCategory.fan,
+      'appliance' => LoadCategory.appliance,
+      'hvac' => LoadCategory.hvac,
+      _ => LoadCategory.other,
+    };
   }
 }
 

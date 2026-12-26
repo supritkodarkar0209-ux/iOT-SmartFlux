@@ -170,15 +170,25 @@ class SettingsScreen extends StatelessWidget {
                 Container(
                   width: 8,
                   height: 8,
-                  decoration: const BoxDecoration(
-                    color: AppColors.success,
+                  decoration: BoxDecoration(
+                    color: (provider.snapshot?.backendConnected ?? false)
+                        ? AppColors.success
+                        : (provider.snapshot?.demoMode ?? false)
+                            ? AppColors.warning
+                            : AppColors.disabled,
                     shape: BoxShape.circle,
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    'Node Gateway Active · Simulated Data Engine',
+                    (provider.snapshot?.demoMode ?? false)
+                        ? 'Demo Mode · Simulated Data Engine'
+                        : (provider.snapshot?.backendConnected ?? false)
+                            ? (provider.repository.persistsToBackend
+                                ? 'Backend API Connected · SQLite Persistence Active'
+                                : 'ESP32 Connected · Direct Device Mode')
+                            : 'Offline · Waiting for backend or ESP32',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: onSurface.withValues(alpha: .55),
                       fontWeight: FontWeight.w500,

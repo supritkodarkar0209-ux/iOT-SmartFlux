@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -7,8 +6,9 @@ import 'package:http/http.dart' as http;
 
 class ApiException implements Exception {
   final String message;
+  final int? statusCode;
 
-  const ApiException(this.message);
+  const ApiException(this.message, {this.statusCode});
 
   @override
   String toString() => message;
@@ -25,88 +25,79 @@ class ApiService {
         client = client ?? http.Client();
 
   Future<dynamic> getJson(String path) async {
-    final uri = baseUri.resolve(path);
-
-    try {
-      debugPrint('SmartFlux GET: $uri');
-
-      final response = await client
-          .get(
-            uri,
-            headers: const {
-              'Accept': 'application/json',
-            },
-          )
-          .timeout(const Duration(seconds: 10));
-
-      debugPrint('SmartFlux HTTP status: ${response.statusCode}');
-      debugPrint('SmartFlux response: ${response.body}');
-
-      if (response.statusCode < 200 ||
-          response.statusCode >= 300) {
-        throw ApiException(
-          'Request failed with HTTP ${response.statusCode}.',
-        );
-      }
-
-      return _decodeJson(response.body);
-    } on TimeoutException {
-      debugPrint('SmartFlux GET timeout: $uri');
-      throw const ApiException(
-        'Request timed out while contacting the ESP32.',
-      );
-    } on ApiException {
-      rethrow;
-    } catch (e) {
-      debugPrint('SmartFlux GET error: $e');
-      throw ApiException(
-        'Could not connect to SmartFlux: $e',
-      );
-    }
+    return _send('GET', path);
   }
 
   Future<dynamic> postJson(
     String path,
     Map<String, dynamic> body,
   ) async {
+    return _send('POST', path, body: body);
+  }
+
+  Future<dynamic> putJson(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    return _send('PUT', path, body: body);
+  }
+
+  Future<dynamic> deleteJson(String path) async {
+    return _send('DELETE', path);
+  }
+
+  Future<dynamic> _send(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+  }) async {
     final uri = baseUri.resolve(path);
+    final headers = <String, String>{
+      'Accept': 'application/json',
+      if (body != null) 'Content-Type': 'application/json',
+    };
 
     try {
-      debugPrint('SmartFlux POST: $uri');
+      debugPrint('SmartFlux $method: $uri');
 
-      final response = await client
-          .post(
-            uri,
-            headers: const {
-              'Accept': 'application/json',
-              'Content-Type': 'application/json',
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 10));
+      final Future<http.Response> requestFuture = switch (method) {
+        'GET' => client.get(uri, headers: headers),
+        'POST' => client.post(uri, headers: headers, body: jsonEncode(body)),
+        'PUT' => client.put(uri, headers: headers, body: jsonEncode(body)),
+        'DELETE' => client.delete(uri, headers: headers),
+        _ => throw ApiException('Unsupported HTTP method: $method'),
+      };
+
+      final response = await requestFuture.timeout(const Duration(seconds: 10));
 
       debugPrint('SmartFlux HTTP status: ${response.statusCode}');
-      debugPrint('SmartFlux response: ${response.body}');
 
-      if (response.statusCode < 200 ||
-          response.statusCode >= 300) {
-        throw ApiException(
-          'Command failed with HTTP ${response.statusCode}.',
-        );
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        String detail = 'Request failed with HTTP ${response.statusCode}.';
+        try {
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map<String, dynamic> && decoded['error'] != null) {
+            detail = decoded['error'].toString();
+          }
+        } catch (_) {}
+        throw ApiException(detail, statusCode: response.statusCode);
       }
 
+      if (response.body.trim().isEmpty) {
+        return <String, dynamic>{};
+      }
       return _decodeJson(response.body);
     } on TimeoutException {
-      debugPrint('SmartFlux POST timeout: $uri');
+      debugPrint('SmartFlux $method timeout: $uri');
       throw const ApiException(
-        'Request timed out while contacting the ESP32.',
+        'Request timed out while contacting SmartFlux.',
       );
     } on ApiException {
       rethrow;
     } catch (e) {
-      debugPrint('SmartFlux POST error: $e');
+      debugPrint('SmartFlux $method error: $e');
       throw ApiException(
-        'Could not send command: $e',
+        'Could not connect to SmartFlux: $e',
       );
     }
   }

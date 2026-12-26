@@ -1,85 +1,35 @@
 import 'package:flutter/material.dart';
+
 import '../../core/constants/app_colors.dart';
 import '../../models/energy_models.dart';
 
 class RoomCard extends StatelessWidget {
   final RoomModel room;
-  const RoomCard({super.key, required this.room});
+  final VoidCallback? onEdit;
+
+  const RoomCard({
+    super.key,
+    required this.room,
+    this.onEdit,
+  });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final onSurface = theme.colorScheme.onSurface;
 
-    debugPrint(
-    'DISPLAY CHECK: ${room.name} = ${room.voltageV.toStringAsFixed(2)} V',
-  );
-
-    if (!room.connected) {
-      return _cardShell(
-        context,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: AppColors.disabled.withValues(alpha: .10),
-                    borderRadius: BorderRadius.circular(11),
-                  ),
-                  child: const Icon(
-                    Icons.link_off_rounded,
-                    color: AppColors.disabled,
-                    size: 18,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    room.name,
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w800,
-                      color: onSurface.withValues(alpha: .5),
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: AppColors.disabled.withValues(alpha: .10),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Text(
-                    'Not connected',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.disabled,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Available for future configuration',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: onSurface.withValues(alpha: .40),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
-    final isActive = room.powerW > 500;
-    final statusColor = isActive ? AppColors.warning : AppColors.success;
-    final statusLabel = isActive ? 'Active' : 'Normal';
+    final sensorOffline = !room.connected;
+    final isActive = !sensorOffline && room.powerW > 500;
+    final Color statusColor = sensorOffline
+        ? AppColors.warning
+        : isActive
+            ? AppColors.warning
+            : AppColors.success;
+    final String statusLabel = sensorOffline
+        ? 'Sensor offline'
+        : isActive
+            ? 'Active'
+            : 'Normal';
 
     return _cardShell(
       context,
@@ -98,24 +48,87 @@ class RoomCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(11),
                 ),
                 child: Icon(
-                  Icons.home_outlined,
+                  sensorOffline
+                      ? Icons.sensors_off_rounded
+                      : Icons.home_outlined,
                   color: statusColor,
                   size: 18,
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      room.name,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (room.type.isNotEmpty)
+                      Text(
+                        room.type,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: onSurface.withValues(alpha: .52),
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                  ],
+                ),
+              ),
+              if (onEdit != null) _RoomMenuButton(onEdit: onEdit!),
+            ],
+          ),
+          const SizedBox(height: 14),
+          // Metrics
+          Row(
+            children: [
+              _Metric(
+                label: 'Voltage',
+                value: sensorOffline
+                    ? '—'
+                    : '${room.voltageV.toStringAsFixed(1)} V',
+              ),
+              const _Divider(),
+              _Metric(
+                label: 'Current',
+                value: sensorOffline
+                    ? '—'
+                    : '${room.currentA.toStringAsFixed(2)} A',
+              ),
+              const _Divider(),
+              _Metric(
+                label: 'Power',
+                value: sensorOffline
+                    ? '—'
+                    : '${room.powerW.toStringAsFixed(0)} W',
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          // Footer
+          Row(
+            children: [
+              Expanded(
                 child: Text(
-                  room.name,
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w800,
+                  sensorOffline && room.sensorHint != null
+                      ? '${room.sensorHint} · '
+                          '${room.loadIds.length} load${room.loadIds.length == 1 ? '' : 's'}'
+                      : '${room.loadIds.length} configured load${room.loadIds.length == 1 ? '' : 's'}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: onSurface.withValues(alpha: .48),
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              const SizedBox(width: 6),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
                   color: statusColor.withValues(alpha: .10),
                   borderRadius: BorderRadius.circular(10),
@@ -131,25 +144,6 @@ class RoomCard extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 16),
-          // Metrics
-          Row(
-            children: [
-              _Metric(label: 'Voltage', value: '${room.voltageV.toStringAsFixed(2)} V'),
-              const _Divider(),
-              _Metric(label: 'Current', value: '${room.currentA.toStringAsFixed(2)} A'),
-              const _Divider(),
-              _Metric(label: 'Power', value: '${room.powerW.toStringAsFixed(0)} W'),
-            ],
-          ),
-          const SizedBox(height: 12),
-          // Footer
-          Text(
-            '${room.loadIds.length} configured load${room.loadIds.length == 1 ? '' : 's'}',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: onSurface.withValues(alpha: .45),
-            ),
-          ),
         ],
       ),
     );
@@ -162,7 +156,7 @@ class RoomCard extends StatelessWidget {
   }) {
     final theme = Theme.of(context);
     return Container(
-      width: 240,
+      width: 252,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: theme.cardColor,
@@ -178,6 +172,43 @@ class RoomCard extends StatelessWidget {
   }
 }
 
+class _RoomMenuButton extends StatelessWidget {
+  final VoidCallback onEdit;
+
+  const _RoomMenuButton({required this.onEdit});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return PopupMenuButton<String>(
+      tooltip: 'Room options',
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 160),
+      color: theme.cardColor,
+      icon: Icon(
+        Icons.more_vert_rounded,
+        size: 19,
+        color: theme.colorScheme.onSurface.withValues(alpha: .65),
+      ),
+      onSelected: (value) {
+        if (value == 'edit') onEdit();
+      },
+      itemBuilder: (_) => const [
+        PopupMenuItem<String>(
+          value: 'edit',
+          child: Row(
+            children: [
+              Icon(Icons.edit_outlined, size: 17, color: AppColors.primary),
+              SizedBox(width: 10),
+              Text('Edit room & appliances'),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _Metric extends StatelessWidget {
   final String label;
   final String value;
@@ -187,7 +218,7 @@ class _Metric extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final onSurface = theme.colorScheme.onSurface;
-  
+
     return Expanded(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -208,6 +239,8 @@ class _Metric extends StatelessWidget {
               fontWeight: FontWeight.w800,
               color: onSurface.withValues(alpha: .85),
             ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
           ),
         ],
       ),

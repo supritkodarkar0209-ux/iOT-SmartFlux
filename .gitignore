@@ -11,6 +11,11 @@ pubspec.lock
 key.properties
 backend/.env
 backend/__pycache__/
+**/__pycache__/
+*.pyc
+backend/*.db
+backend/*.db-shm
+backend/*.db-wal
 *.log
 .idea/caches/
 .idea/libraries/

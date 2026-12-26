@@ -1,6 +1,7 @@
 import 'dart:math';
-import 'package:flutter/material.dart';
+
 import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/material.dart';
 
 import '../../core/constants/app_colors.dart';
 import '../../core/enums/app_enums.dart';
@@ -9,7 +10,6 @@ import '../../providers/app_provider.dart';
 import '../../widgets/charts/line_chart.dart';
 import '../../widgets/common/app_header.dart';
 
-/// Selectable visualization modes for the analytics view.
 enum VisualizationType { line, bar, donut }
 
 extension VisualizationTypeLabel on VisualizationType {
@@ -33,7 +33,6 @@ class AnalyticsScreen extends StatefulWidget {
 }
 
 class _AnalyticsScreenState extends State<AnalyticsScreen> {
-  // Only the three requested time filters are exposed to the user.
   static const List<TimeRange> _allowedRanges = [
     TimeRange.today,
     TimeRange.days7,
@@ -42,52 +41,275 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
 
   TimeRange _selectedRange = TimeRange.today;
   VisualizationType _visualization = VisualizationType.line;
+  String _lineMetric = 'power';
   String? _selectedRoomId;
+
+  AnalyticsSummary? _summary;
+  bool _loading = true;
+  bool _fetching = false;
+  String? _error;
+  DateTime? _lastSeenUpdate;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastSeenUpdate = widget.provider.lastUpdated;
+    widget.provider.addListener(_onProviderChanged);
+    _loadAnalytics();
+  }
+
+  @override
+  void dispose() {
+    widget.provider.removeListener(_onProviderChanged);
+    super.dispose();
+  }
+
+  void _onProviderChanged() {
+    final rooms = widget.provider.rooms;
+    if (_selectedRoomId != null &&
+        rooms.isNotEmpty &&
+        !rooms.any((r) => r.id == _selectedRoomId)) {
+      _selectedRoomId = null;
+    }
+
+    final updated = widget.provider.lastUpdated;
+    if (updated != null && updated != _lastSeenUpdate) {
+      _lastSeenUpdate = updated;
+      _loadAnalytics(silent: true);
+    }
+  }
+
+  Future<void> _loadAnalytics({bool silent = false}) async {
+    if (_fetching) return;
+    _fetching = true;
+
+    if (!silent && mounted) {
+      setState(() {
+        _loading = _summary == null;
+        _error = null;
+      });
+    }
+
+    final requestedRange = _selectedRange;
+    final requestedRoom = _selectedRoomId;
+
+    try {
+      final result = await widget.provider.repository.analytics(
+        range: requestedRange,
+        roomId: requestedRoom,
+      );
+      if (!mounted) return;
+      if (requestedRange == _selectedRange &&
+          requestedRoom == _selectedRoomId) {
+        setState(() {
+          _summary = result;
+          _loading = false;
+          _error = null;
+        });
+      }
+    } catch (_) {
+      if (!mounted) return;
+      if (requestedRange == _selectedRange &&
+          requestedRoom == _selectedRoomId) {
+        setState(() {
+          _loading = false;
+          _error = 'Unable to load analytics from the backend.';
+        });
+      }
+    } finally {
+      _fetching = false;
+    }
+  }
+
+  void _selectRange(TimeRange range) {
+    if (_selectedRange == range) return;
+    setState(() => _selectedRange = range);
+    _loadAnalytics();
+  }
+
+  void _selectRoom(String? roomId) {
+    if (_selectedRoomId == roomId) return;
+    setState(() => _selectedRoomId = roomId);
+    _loadAnalytics();
+  }
 
   @override
   Widget build(BuildContext context) {
     final rooms = widget.provider.rooms;
     final loads = widget.provider.loads;
-    final events = widget.provider.optimizationEvents;
+    final safeRoomId = (_selectedRoomId != null &&
+            rooms.any((r) => r.id == _selectedRoomId))
+        ? _selectedRoomId
+        : null;
 
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 30),
-      children: [
-        const AppHeader(
-          title: 'Analytics',
-          subtitle: 'Trends derived from the same monitoring data',
-        ),
-        _TimeRangeFilter(
-          ranges: _allowedRanges,
-          selected: _selectedRange,
-          onSelected: (r) => setState(() => _selectedRange = r),
-        ),
-        _VisualizationSelector(
-          type: _visualization,
-          onSelected: (t) => setState(() => _visualization = t),
-        ),
-        if (_visualization == VisualizationType.bar ||
-            _visualization == VisualizationType.donut)
+    return RefreshIndicator(
+      onRefresh: () async {
+        await widget.provider.refresh();
+        await _loadAnalytics();
+      },
+      child: ListView(
+        padding: const EdgeInsets.only(bottom: 30),
+        children: [
+          const AppHeader(
+            title: 'Analytics',
+            subtitle: 'Calculated from real recorded monitoring data',
+          ),
+          _TimeRangeFilter(
+            ranges: _allowedRanges,
+            selected: _selectedRange,
+            onSelected: _selectRange,
+          ),
+          _VisualizationSelector(
+            type: _visualization,
+            onSelected: (t) => setState(() => _visualization = t),
+          ),
+          if (_visualization == VisualizationType.line)
+            _MetricSelector(
+              selected: _lineMetric,
+              onSelected: (m) => setState(() => _lineMetric = m),
+            ),
           _RoomFilter(
             rooms: rooms,
-            selectedId: _selectedRoomId,
-            onSelected: (v) => setState(() => _selectedRoomId = v),
+            selectedId: safeRoomId,
+            onSelected: _selectRoom,
           ),
-        _ChartSection(
-          visualization: _visualization,
-          range: _selectedRange,
-          provider: widget.provider,
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 8),
+            child: _buildChart(rooms, loads, safeRoomId),
+          ),
+          const SizedBox(height: 12),
+          _IndicatorsSection(
+            summary: _summary,
+            loading: _loading,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChart(
+    List<RoomModel> rooms,
+    List<LoadModel> loads,
+    String? selectedRoomId,
+  ) {
+    final theme = Theme.of(context);
+    if (_loading && _summary == null) {
+      return Container(
+        height: 260,
+        decoration: BoxDecoration(
+          color: theme.cardColor,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: theme.dividerColor.withValues(alpha: .35),
+          ),
+        ),
+        child: const Center(
+          child: CircularProgressIndicator(color: AppColors.primary),
+        ),
+      );
+    }
+
+    if (_error != null && _summary == null) {
+      return _EmptyChartCard(
+        icon: Icons.cloud_off_outlined,
+        message: _error!,
+        actionLabel: 'Retry',
+        onAction: _loadAnalytics,
+      );
+    }
+
+    final summary = _summary;
+    if (summary == null || !summary.hasData) {
+      return const _EmptyChartCard(
+        icon: Icons.show_chart_rounded,
+        message: 'No historical readings recorded for this period yet.\n'
+            'Charts will update automatically as real readings arrive.',
+      );
+    }
+
+    return switch (_visualization) {
+      VisualizationType.line => _LineChartCard(
+          points: _lineMetric == 'energy'
+              ? summary.energySeries
+              : summary.powerSeries,
+          unit: _lineMetric == 'energy' ? 'kWh' : 'W',
+          title: _lineMetric == 'energy'
+              ? 'Recorded Energy (kWh per interval)'
+              : 'Recorded Power Demand (W)',
+        ),
+      VisualizationType.bar => _RoomLoadBarChart(
+          summary: summary,
           rooms: rooms,
           loads: loads,
-          selectedRoomId: _selectedRoomId,
+          selectedRoomId: selectedRoomId,
         ),
-        const _Spacer(),
-        _IndicatorsSection(
-          range: _selectedRange,
-          provider: widget.provider,
-          events: events,
+      VisualizationType.donut => _RoomLoadDonutChart(
+          summary: summary,
+          rooms: rooms,
+          loads: loads,
+          selectedRoomId: selectedRoomId,
         ),
-      ],
+    };
+  }
+}
+
+class _EmptyChartCard extends StatelessWidget {
+  final IconData icon;
+  final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  const _EmptyChartCard({
+    required this.icon,
+    required this.message,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final onSurface = theme.colorScheme.onSurface;
+    return Container(
+      height: 240,
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+        color: theme.cardColor,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: theme.dividerColor.withValues(alpha: .35),
+        ),
+      ),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 30, color: onSurface.withValues(alpha: .40)),
+            const SizedBox(height: 10),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: onSurface.withValues(alpha: 0.65),
+                fontSize: 13,
+              ),
+            ),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(height: 10),
+              TextButton(
+                onPressed: onAction,
+                child: Text(
+                  actionLabel!,
+                  style: const TextStyle(
+                    color: AppColors.primary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }
@@ -109,43 +331,39 @@ class _TimeRangeFilter extends StatelessWidget {
     final onSurface = theme.colorScheme.onSurface;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 6),
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 6),
       child: Wrap(
         spacing: 8,
         runSpacing: 8,
-        children: ranges.map(
-          (r) {
-            final isSelected = selected == r;
-            return ChoiceChip(
-              label: Text(_label(r)),
-              selected: isSelected,
-              onSelected: (_) => onSelected(r),
-              selectedColor: AppColors.primary.withValues(alpha: .16),
-              backgroundColor: theme.cardColor,
-              side: BorderSide(
-                color: isSelected
-                    ? AppColors.primary
-                    : theme.dividerColor.withValues(alpha: .35),
-              ),
-              labelStyle: TextStyle(
-                color: isSelected ? AppColors.primary : onSurface,
-                fontWeight: FontWeight.w700,
-              ),
-            );
-          },
-        ).toList(),
+        children: ranges.map((r) {
+          final isSelected = selected == r;
+          return ChoiceChip(
+            label: Text(_label(r)),
+            selected: isSelected,
+            onSelected: (_) => onSelected(r),
+            selectedColor: AppColors.primary.withValues(alpha: .16),
+            backgroundColor: theme.cardColor,
+            side: BorderSide(
+              color: isSelected
+                  ? AppColors.primary
+                  : theme.dividerColor.withValues(alpha: .35),
+            ),
+            labelStyle: TextStyle(
+              color: isSelected ? AppColors.primary : onSurface,
+              fontWeight: FontWeight.w700,
+            ),
+          );
+        }).toList(),
       ),
     );
   }
 
-  String _label(TimeRange r) {
-    return switch (r) {
-      TimeRange.today => 'Today',
-      TimeRange.days7 => '7 Days',
-      TimeRange.days30 => '30 Days',
-      _ => r.name,
-    };
-  }
+  String _label(TimeRange r) => switch (r) {
+        TimeRange.today => 'Today',
+        TimeRange.days7 => '7 Days',
+        TimeRange.days30 => '30 Days',
+        _ => r.name,
+      };
 }
 
 class _VisualizationSelector extends StatelessWidget {
@@ -178,35 +396,75 @@ class _VisualizationSelector extends StatelessWidget {
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
-                children: [
-                  ...VisualizationType.values.map(
-                    (t) {
-                      final isSelected = type == t;
-                      return Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: FilterChip(
-                          label: Text(t.label),
-                          selected: isSelected,
-                          onSelected: (_) => onSelected(t),
-                          selectedColor: AppColors.primary.withValues(alpha: .16),
-                          backgroundColor: theme.cardColor,
-                          side: BorderSide(
-                            color: isSelected
-                                ? AppColors.primary
-                                : theme.dividerColor.withValues(alpha: .35),
-                          ),
-                          labelStyle: TextStyle(
-                            color: isSelected ? AppColors.primary : onSurface,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ],
+                children: VisualizationType.values.map((t) {
+                  final isSelected = type == t;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilterChip(
+                      label: Text(t.label),
+                      selected: isSelected,
+                      onSelected: (_) => onSelected(t),
+                      selectedColor: AppColors.primary.withValues(alpha: .16),
+                      backgroundColor: theme.cardColor,
+                      side: BorderSide(
+                        color: isSelected
+                            ? AppColors.primary
+                            : theme.dividerColor.withValues(alpha: .35),
+                      ),
+                      labelStyle: TextStyle(
+                        color: isSelected ? AppColors.primary : onSurface,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  );
+                }).toList(),
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MetricSelector extends StatelessWidget {
+  final String selected;
+  final ValueChanged<String> onSelected;
+
+  const _MetricSelector({
+    required this.selected,
+    required this.onSelected,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final onSurface = theme.colorScheme.onSurface;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 6, 20, 2),
+      child: Wrap(
+        spacing: 8,
+        children: [
+          for (final entry in [('power', 'Power (W)'), ('energy', 'Energy (kWh)')])
+            ChoiceChip(
+              label: Text(entry.$2),
+              selected: selected == entry.$1,
+              onSelected: (_) => onSelected(entry.$1),
+              selectedColor: AppColors.primary.withValues(alpha: .14),
+              backgroundColor: theme.cardColor,
+              side: BorderSide(
+                color: selected == entry.$1
+                    ? AppColors.primary
+                    : theme.dividerColor.withValues(alpha: .30),
+              ),
+              labelStyle: TextStyle(
+                color: selected == entry.$1
+                    ? AppColors.primary
+                    : onSurface.withValues(alpha: .80),
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
         ],
       ),
     );
@@ -230,8 +488,9 @@ class _RoomFilter extends StatelessWidget {
     final onSurface = theme.colorScheme.onSurface;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
       child: DropdownButtonFormField<String?>(
+        key: ValueKey(selectedId),
         initialValue: selectedId,
         dropdownColor: theme.cardColor,
         iconEnabledColor: onSurface,
@@ -241,168 +500,137 @@ class _RoomFilter extends StatelessWidget {
           labelStyle: TextStyle(color: onSurface.withValues(alpha: 0.7)),
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(14),
-            borderSide: BorderSide(color: theme.dividerColor.withValues(alpha: .4)),
+            borderSide: BorderSide(
+              color: theme.dividerColor.withValues(alpha: .4),
+            ),
           ),
-          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         ),
         items: [
           const DropdownMenuItem<String?>(
             value: null,
             child: Text('All rooms'),
           ),
-          ...rooms.where((r) => r.connected).map(
+          ...rooms.map(
             (r) => DropdownMenuItem<String?>(
               value: r.id,
               child: Text(r.name),
             ),
           ),
         ],
-        onChanged: (v) => onSelected(v),
+        onChanged: onSelected,
       ),
     );
   }
 }
 
-class _ChartSection extends StatelessWidget {
-  final VisualizationType visualization;
-  final TimeRange range;
-  final AppProvider provider;
-  final List<RoomModel> rooms;
-  final List<LoadModel> loads;
-  final String? selectedRoomId;
-
-  const _ChartSection({
-    required this.visualization,
-    required this.range,
-    required this.provider,
-    required this.rooms,
-    required this.loads,
-    required this.selectedRoomId,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 10, 20, 8),
-      child: switch (visualization) {
-        VisualizationType.line => _LineChartCard(range: range, provider: provider),
-        VisualizationType.bar => _RoomLoadBarChart(
-            rooms: rooms,
-            loads: loads,
-            selectedRoomId: selectedRoomId,
-            range: range,
-          ),
-        VisualizationType.donut => _RoomLoadDonutChart(
-            rooms: rooms,
-            loads: loads,
-            selectedRoomId: selectedRoomId,
-            range: range,
-          ),
-      },
-    );
-  }
-}
-
-/// Line chart: energy consumption over time (same underlying demo data, time series).
 class _LineChartCard extends StatelessWidget {
-  final TimeRange range;
-  final AppProvider provider;
+  final List<ReadingPoint> points;
+  final String unit;
+  final String title;
 
-  const _LineChartCard({required this.range, required this.provider});
+  const _LineChartCard({
+    required this.points,
+    required this.unit,
+    required this.title,
+  });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return FutureBuilder<List<ReadingPoint>>(
-      future: provider.repository.history(metric: 'energy', range: range),
-      builder: (c, s) {
-        if (s.connectionState != ConnectionState.done) {
-          return Container(
-            height: 240,
-            decoration: BoxDecoration(
-              color: theme.cardColor,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: const Center(child: CircularProgressIndicator()),
-          );
-        }
-        if (s.hasError) {
-          return Container(
-            height: 240,
-            decoration: BoxDecoration(
-              color: theme.cardColor,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Center(
-              child: Text(
-                'Unable to load analytics.',
-                style: TextStyle(color: theme.colorScheme.onSurface.withValues(alpha: 0.6)),
+    final onSurface = theme.colorScheme.onSurface;
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: theme.cardColor,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: theme.dividerColor.withValues(alpha: .35),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 6, bottom: 4),
+            child: Text(
+              title,
+              style: TextStyle(
+                color: onSurface.withValues(alpha: 0.65),
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
               ),
             ),
-          );
-        }
-        return Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: theme.cardColor,
-            borderRadius: BorderRadius.circular(20),
           ),
-          child: SmartLineChart(
-            points: s.data ?? const [],
+          SmartLineChart(
+            points: points,
             color: AppColors.primary,
-            unit: 'kWh',
+            unit: unit,
+            emptyMessage: 'No $unit readings recorded for this period.',
           ),
-        );
-      },
+        ],
+      ),
     );
   }
 }
 
-/// Bar chart: compare energy consumption between rooms/loads (snapshot & demo data).
 class _RoomLoadBarChart extends StatelessWidget {
+  final AnalyticsSummary summary;
   final List<RoomModel> rooms;
   final List<LoadModel> loads;
   final String? selectedRoomId;
-  final TimeRange range;
 
   const _RoomLoadBarChart({
+    required this.summary,
     required this.rooms,
     required this.loads,
     required this.selectedRoomId,
-    required this.range,
   });
 
-  List<({String name, double value})> _getDataItems() {
-    final double rangeFactor = switch (range) {
-      TimeRange.today => 1.0,
-      TimeRange.days7 => 6.8,
-      TimeRange.days30 => 29.5,
-      _ => 1.0,
-    };
-
-    if (selectedRoomId == null) {
-      final connectedRooms = rooms.where((r) => r.connected).toList();
-      return connectedRooms.map((r) {
-        final roomLoads = loads.where((l) => l.roomId == r.id && l.state == LoadState.on);
-        final power = r.powerW > 0
-            ? r.powerW
-            : roomLoads.fold(0.0, (sum, l) => sum + l.powerW);
-        final baseEnergy = (power / 1000.0) * 4.2;
-        final val = max(0.15, baseEnergy * rangeFactor);
-        return (name: r.name, value: double.parse(val.toStringAsFixed(2)));
-      }).toList();
-    } else {
-      final roomLoads = loads.where((l) => l.roomId == selectedRoomId).toList();
-      final target = roomLoads.isNotEmpty ? roomLoads : loads;
-      return target.map((l) {
-        final power = l.state == LoadState.on
-            ? (l.powerW > 0 ? l.powerW : 120.0)
-            : 0.0;
-        final baseEnergy = (power / 1000.0) * 4.2;
-        final val = max(power > 0 ? 0.1 : 0.0, baseEnergy * rangeFactor);
-        return (name: l.name, value: double.parse(val.toStringAsFixed(2)));
-      }).toList();
+  String _liveRoomName(String id, String fallback) {
+    for (final r in rooms) {
+      if (r.id == id) return r.name;
     }
+    return fallback;
+  }
+
+  String _liveLoadName(String id, String fallback) {
+    for (final l in loads) {
+      if (l.id == id) return l.name;
+    }
+    return fallback;
+  }
+
+  List<({String name, double value, bool shared})> _getDataItems() {
+    if (selectedRoomId == null) {
+      return summary.roomBreakdown
+          .map(
+            (r) => (
+              name: _liveRoomName(r.id, r.name),
+              value: r.energyKwh,
+              shared: false,
+            ),
+          )
+          .toList();
+    }
+    return summary.loadBreakdown
+        .where((l) => l.roomId == selectedRoomId)
+        .map(
+          (l) => (
+            name: _liveLoadName(l.id, l.name),
+            value: l.energyKwh,
+            shared: l.sharedCircuit,
+          ),
+        )
+        .toList();
+  }
+
+  String _formatEnergy(double value) {
+    if (value >= 1) return value.toStringAsFixed(2);
+    if (value >= 0.01) return value.toStringAsFixed(4);
+    return value.toStringAsFixed(6);
   }
 
   @override
@@ -412,36 +640,36 @@ class _RoomLoadBarChart extends StatelessWidget {
     final dividerColor = theme.dividerColor;
     final items = _getDataItems();
     final titles = items.map((e) => e.name).toList();
-
-    final maxY = items.fold<double>(0, (maxVal, item) => item.value > maxVal ? item.value : maxVal);
+    final maxY = items.fold<double>(
+      0,
+      (maxVal, item) => item.value > maxVal ? item.value : maxVal,
+    );
 
     if (items.isEmpty) {
-      return Container(
-        padding: const EdgeInsets.all(30),
-        decoration: BoxDecoration(
-          color: theme.cardColor,
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Center(
-          child: Text(
-            'No room data available.',
-            style: TextStyle(color: onSurface.withValues(alpha: 0.7)),
-          ),
-        ),
+      return const _EmptyChartCard(
+        icon: Icons.bar_chart_rounded,
+        message: 'No recorded room or appliance readings for this period.',
       );
     }
 
-    final adjustedMaxY = maxY > 0 ? maxY * 1.2 : 1.0;
-    final interval = max(0.5, adjustedMaxY / 4);
+    if (maxY <= 0) {
+      return const _EmptyChartCard(
+        icon: Icons.bar_chart_rounded,
+        message:
+            'Recorded energy is 0.00 kWh for this period.\nSwitch on connected loads to measure actual consumption.',
+      );
+    }
+
+    final adjustedMaxY = maxY * 1.25;
+    final interval = max(0.0001, adjustedMaxY / 4);
+    final hasShared = items.any((i) => i.shared);
 
     final groups = items.asMap().entries.map((e) {
-      final idx = e.key;
-      final item = e.value;
       return BarChartGroupData(
-        x: idx,
+        x: e.key,
         barRods: [
           BarChartRodData(
-            toY: item.value,
+            toY: e.value.value,
             color: AppColors.primary,
             width: 24,
             borderRadius: BorderRadius.circular(6),
@@ -455,6 +683,9 @@ class _RoomLoadBarChart extends StatelessWidget {
       decoration: BoxDecoration(
         color: theme.cardColor,
         borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: theme.dividerColor.withValues(alpha: .35),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -462,7 +693,7 @@ class _RoomLoadBarChart extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(left: 6, bottom: 8),
             child: Text(
-              'Energy Consumption (kWh)',
+              'Recorded Energy Consumption (kWh)',
               style: TextStyle(
                 color: onSurface.withValues(alpha: 0.65),
                 fontSize: 12,
@@ -471,7 +702,7 @@ class _RoomLoadBarChart extends StatelessWidget {
             ),
           ),
           SizedBox(
-            height: 210,
+            height: 220,
             child: BarChart(
               BarChartData(
                 maxY: adjustedMaxY,
@@ -480,9 +711,11 @@ class _RoomLoadBarChart extends StatelessWidget {
                     tooltipBorderRadius: BorderRadius.circular(8),
                     getTooltipColor: (_) => theme.cardColor,
                     getTooltipItem: (group, groupIndex, rod, rodIndex) {
-                      if (groupIndex < 0 || groupIndex >= titles.length) return null;
+                      if (groupIndex < 0 || groupIndex >= titles.length) {
+                        return null;
+                      }
                       return BarTooltipItem(
-                        '${titles[groupIndex]}\n${rod.toY.toStringAsFixed(2)} kWh',
+                        '${titles[groupIndex]}\n${_formatEnergy(rod.toY)} kWh',
                         const TextStyle(
                           color: AppColors.primary,
                           fontWeight: FontWeight.w800,
@@ -497,10 +730,12 @@ class _RoomLoadBarChart extends StatelessWidget {
                   bottomTitles: AxisTitles(
                     sideTitles: SideTitles(
                       showTitles: true,
-                      reservedSize: 28,
+                      reservedSize: 32,
                       getTitlesWidget: (value, meta) {
                         final idx = value.toInt();
-                        if (idx < 0 || idx >= titles.length) return const SizedBox.shrink();
+                        if (idx < 0 || idx >= titles.length) {
+                          return const SizedBox.shrink();
+                        }
                         return Padding(
                           padding: const EdgeInsets.only(top: 6),
                           child: Text(
@@ -510,6 +745,8 @@ class _RoomLoadBarChart extends StatelessWidget {
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
                             ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.center,
                           ),
                         );
@@ -519,14 +756,16 @@ class _RoomLoadBarChart extends StatelessWidget {
                   leftTitles: AxisTitles(
                     sideTitles: SideTitles(
                       showTitles: true,
-                      reservedSize: 38,
+                      reservedSize: 52,
                       interval: interval,
                       getTitlesWidget: (value, meta) {
-                        if (value == meta.min || value == meta.max) return const SizedBox.shrink();
+                        if (value == meta.min || value == meta.max) {
+                          return const SizedBox.shrink();
+                        }
                         return Padding(
                           padding: const EdgeInsets.only(right: 6),
                           child: Text(
-                            value.toStringAsFixed(value < 10 ? 1 : 0),
+                            _formatEnergy(value),
                             style: TextStyle(
                               color: onSurface.withValues(alpha: 0.55),
                               fontSize: 10,
@@ -538,15 +777,19 @@ class _RoomLoadBarChart extends StatelessWidget {
                       },
                     ),
                   ),
-                  topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                  rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                  topTitles: const AxisTitles(
+                    sideTitles: SideTitles(showTitles: false),
+                  ),
+                  rightTitles: const AxisTitles(
+                    sideTitles: SideTitles(showTitles: false),
+                  ),
                 ),
                 gridData: FlGridData(
                   show: true,
                   drawVerticalLine: false,
                   horizontalInterval: interval,
                   getDrawingHorizontalLine: (_) => FlLine(
-                    color: dividerColor.withValues(alpha: 0.12),
+                    color: dividerColor.withValues(alpha: 0.14),
                     strokeWidth: 1,
                   ),
                 ),
@@ -556,24 +799,34 @@ class _RoomLoadBarChart extends StatelessWidget {
               ),
             ),
           ),
+          if (hasShared)
+            Padding(
+              padding: const EdgeInsets.only(top: 8, left: 6),
+              child: Text(
+                'Note: Appliances on a shared sensor reflect the combined circuit reading.',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: AppColors.warning.withValues(alpha: .9),
+                ),
+              ),
+            ),
         ],
       ),
     );
   }
 }
 
-/// Donut chart: percentage distribution of energy consumption between rooms/loads.
 class _RoomLoadDonutChart extends StatelessWidget {
+  final AnalyticsSummary summary;
   final List<RoomModel> rooms;
   final List<LoadModel> loads;
   final String? selectedRoomId;
-  final TimeRange range;
 
   const _RoomLoadDonutChart({
+    required this.summary,
     required this.rooms,
     required this.loads,
     required this.selectedRoomId,
-    required this.range,
   });
 
   static const _sectionColors = [
@@ -585,48 +838,87 @@ class _RoomLoadDonutChart extends StatelessWidget {
     Color(0xFFFF6D00),
   ];
 
-  List<({String name, double value})> _getDataItems() {
-    if (selectedRoomId == null) {
-      final connectedRooms = rooms.where((r) => r.connected).toList();
-      return connectedRooms.map((r) {
-        final roomLoads = loads.where((l) => l.roomId == r.id && l.state == LoadState.on);
-        final power = r.powerW > 0
-            ? r.powerW
-            : roomLoads.fold(0.0, (sum, l) => sum + l.powerW);
-        return (name: r.name, value: max(10.0, power));
-      }).toList();
-    } else {
-      final roomLoads = loads.where((l) => l.roomId == selectedRoomId).toList();
-      final target = roomLoads.isNotEmpty ? roomLoads : loads;
-      return target.map((l) {
-        final power = l.state == LoadState.on
-            ? (l.powerW > 0 ? l.powerW : 110.0)
-            : 5.0;
-        return (name: l.name, value: power);
-      }).toList();
+  String _liveRoomName(String id, String fallback) {
+    for (final r in rooms) {
+      if (r.id == id) return r.name;
     }
+    return fallback;
+  }
+
+  String _liveLoadName(String id, String fallback) {
+    for (final l in loads) {
+      if (l.id == id) return l.name;
+    }
+    return fallback;
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final onSurface = theme.colorScheme.onSurface;
-    final items = _getDataItems();
+
+    // Prefer real average/current power; fall back to real energy if power is 0.
+    bool usingEnergy = false;
+    List<({String name, double value})> items;
+
+    if (selectedRoomId == null) {
+      final powerItems = summary.roomBreakdown
+          .map(
+            (r) => (
+              name: _liveRoomName(r.id, r.name),
+              value: r.avgPowerW > 0 ? r.avgPowerW : r.powerW,
+            ),
+          )
+          .where((e) => e.value > 0)
+          .toList();
+      if (powerItems.isNotEmpty) {
+        items = powerItems;
+      } else {
+        usingEnergy = true;
+        items = summary.roomBreakdown
+            .map(
+              (r) => (
+                name: _liveRoomName(r.id, r.name),
+                value: r.energyKwh,
+              ),
+            )
+            .where((e) => e.value > 0)
+            .toList();
+      }
+    } else {
+      final roomLoads =
+          summary.loadBreakdown.where((l) => l.roomId == selectedRoomId).toList();
+      final powerItems = roomLoads
+          .map(
+            (l) => (
+              name: _liveLoadName(l.id, l.name),
+              value: l.powerW,
+            ),
+          )
+          .where((e) => e.value > 0)
+          .toList();
+      if (powerItems.isNotEmpty) {
+        items = powerItems;
+      } else {
+        usingEnergy = true;
+        items = roomLoads
+            .map(
+              (l) => (
+                name: _liveLoadName(l.id, l.name),
+                value: l.energyKwh,
+              ),
+            )
+            .where((e) => e.value > 0)
+            .toList();
+      }
+    }
+
     final total = items.fold<double>(0, (sum, e) => sum + e.value);
 
     if (items.isEmpty || total <= 0) {
-      return Container(
-        padding: const EdgeInsets.all(30),
-        decoration: BoxDecoration(
-          color: theme.cardColor,
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Center(
-          child: Text(
-            'No room data available.',
-            style: TextStyle(color: onSurface.withValues(alpha: 0.7)),
-          ),
-        ),
+      return const _EmptyChartCard(
+        icon: Icons.pie_chart_outline_rounded,
+        message: 'No non-zero readings recorded to show distribution yet.',
       );
     }
 
@@ -640,7 +932,7 @@ class _RoomLoadDonutChart extends StatelessWidget {
           value: item.value,
           title: '${pct.toStringAsFixed(1)}%',
           color: color,
-          radius: 65,
+          radius: 62,
           titleStyle: const TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w800,
@@ -659,16 +951,32 @@ class _RoomLoadDonutChart extends StatelessWidget {
       decoration: BoxDecoration(
         color: theme.cardColor,
         borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: theme.dividerColor.withValues(alpha: .35),
+        ),
       ),
       child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
         children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              usingEnergy
+                  ? 'Recorded Energy Share (kWh)'
+                  : 'Recorded Power Share (W)',
+              style: TextStyle(
+                color: onSurface.withValues(alpha: 0.65),
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
           SizedBox(
             height: 220,
             child: PieChart(
               PieChartData(
                 sectionsSpace: 3,
-                centerSpaceRadius: 55,
+                centerSpaceRadius: 52,
                 sections: sections.map((s) => s.section).toList(),
               ),
             ),
@@ -699,7 +1007,9 @@ class _RoomLoadDonutChart extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    '${s.value.toStringAsFixed(0)} W (${s.pct.toStringAsFixed(1)}%)',
+                    usingEnergy
+                        ? '${s.value.toStringAsFixed(4)} kWh (${s.pct.toStringAsFixed(1)}%)'
+                        : '${s.value.toStringAsFixed(1)} W (${s.pct.toStringAsFixed(1)}%)',
                     style: TextStyle(
                       color: onSurface.withValues(alpha: 0.7),
                       fontWeight: FontWeight.w600,
@@ -717,100 +1027,92 @@ class _RoomLoadDonutChart extends StatelessWidget {
 }
 
 class _IndicatorsSection extends StatelessWidget {
-  final TimeRange range;
-  final AppProvider provider;
-  final List<OptimizationEvent> events;
+  final AnalyticsSummary? summary;
+  final bool loading;
 
   const _IndicatorsSection({
-    required this.range,
-    required this.provider,
-    required this.events,
+    required this.summary,
+    required this.loading,
   });
+
+  String _formatPower(double? value) {
+    if (value == null) return '—';
+    if (value >= 1000) return '${(value / 1000).toStringAsFixed(2)} kW';
+    return '${value.toStringAsFixed(value < 10 ? 1 : 0)} W';
+  }
+
+  String _formatEnergy(double? value) {
+    if (value == null) return '—';
+    if (value >= 1) return '${value.toStringAsFixed(2)} kWh';
+    return '${value.toStringAsFixed(4)} kWh';
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final onSurface = theme.colorScheme.onSurface;
+    final s = summary;
+    final hasData = !loading && s != null && s.hasData;
 
-    return FutureBuilder<List<List<ReadingPoint>>>(
-      future: Future.wait([
-        provider.repository.history(metric: 'power', range: range),
-        provider.repository.history(metric: 'energy', range: range),
-      ]),
-      builder: (context, snapshot) {
-        final hasData = snapshot.hasData && snapshot.data != null;
-        final powerPoints = hasData ? snapshot.data![0] : const <ReadingPoint>[];
-        final energyPoints = hasData ? snapshot.data![1] : const <ReadingPoint>[];
+    final stats = <_Stat>[
+      _Stat(
+        title: 'Peak Demand',
+        value: hasData ? _formatPower(s.peakDemandW) : '—',
+        subtitle: hasData ? '${s.sampleCount} samples' : 'No data',
+      ),
+      _Stat(
+        title: 'Average Demand',
+        value: hasData ? _formatPower(s.averageDemandW) : '—',
+        subtitle: hasData ? 'Recorded mean' : 'No data',
+      ),
+      _Stat(
+        title: 'Total Energy',
+        value: hasData ? _formatEnergy(s.totalEnergyKwh) : '—',
+        subtitle: hasData ? 'Measured total' : 'No data',
+      ),
+      _Stat(
+        title: 'Energy Saved',
+        value: hasData && s.baselineAvailable
+            ? _formatEnergy(s.energySavedKwh)
+            : '—',
+        subtitle: hasData && s.baselineAvailable
+            ? 'vs baseline'
+            : 'No baseline available',
+      ),
+    ];
 
-        final double peakDemand = powerPoints.isEmpty
-            ? 0.0
-            : powerPoints.map((p) => p.value).reduce(max);
-
-        final double avgDemand = powerPoints.isEmpty
-            ? 0.0
-            : powerPoints.map((p) => p.value).reduce((a, b) => a + b) / powerPoints.length;
-
-        final double totalEnergy = energyPoints.fold<double>(
-            0.0, (sum, p) => sum + p.value);
-
-        final duration = switch (range) {
-          TimeRange.today => const Duration(hours: 24),
-          TimeRange.days7 => const Duration(days: 7),
-          TimeRange.days30 => const Duration(days: 30),
-          _ => const Duration(hours: 24),
-        };
-        final cutoff = DateTime.now().subtract(duration);
-        final periodEvents = events.where((e) => e.timestamp.isAfter(cutoff)).toList();
-        final eventSavings = periodEvents.fold<double>(
-          0.0,
-          (sum, e) => sum + max(0.0, (e.demandBeforeW - e.demandAfterW) / 1000.0 * 2.0),
-        );
-        final double energySaved = (totalEnergy * 0.085) + eventSavings;
-
-        final stats = <_Stat>[
-          _Stat(
-            title: 'Peak Demand',
-            value: hasData
-                ? (peakDemand >= 1000
-                    ? '${(peakDemand / 1000).toStringAsFixed(2)} kW'
-                    : '${peakDemand.toStringAsFixed(0)} W')
-                : '--',
-          ),
-          _Stat(
-            title: 'Average Demand',
-            value: hasData
-                ? (avgDemand >= 1000
-                    ? '${(avgDemand / 1000).toStringAsFixed(2)} kW'
-                    : '${avgDemand.toStringAsFixed(0)} W')
-                : '--',
-          ),
-          _Stat(
-            title: 'Total Energy',
-            value: hasData ? '${totalEnergy.toStringAsFixed(2)} kWh' : '--',
-          ),
-          _Stat(
-            title: 'Energy Saved',
-            value: hasData ? '${energySaved.toStringAsFixed(2)} kWh' : '--',
-          ),
-        ];
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
-              child: Text(
-                'Key indicators',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w800,
-                  color: onSurface,
-                ),
-              ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
+          child: Text(
+            'Key indicators',
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w800,
+              color: onSurface,
             ),
-            _IndicatorRow(stats: stats),
-          ],
-        );
-      },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final width = constraints.maxWidth;
+              final columns = width > 600 ? 4 : 2;
+              final itemWidth = (width - (columns - 1) * 12) / columns;
+
+              return Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: stats
+                    .map((stat) => SizedBox(width: itemWidth, child: stat))
+                    .toList(),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }
@@ -818,8 +1120,13 @@ class _IndicatorsSection extends StatelessWidget {
 class _Stat extends StatelessWidget {
   final String title;
   final String value;
+  final String? subtitle;
 
-  const _Stat({required this.title, required this.value});
+  const _Stat({
+    required this.title,
+    required this.value,
+    this.subtitle,
+  });
 
   @override
   Widget build(BuildContext c) {
@@ -860,42 +1167,20 @@ class _Stat extends StatelessWidget {
               ),
             ),
           ),
+          if (subtitle != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              subtitle!,
+              style: TextStyle(
+                fontSize: 10.5,
+                color: onSurface.withValues(alpha: 0.45),
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
         ],
       ),
     );
   }
-}
-
-class _IndicatorRow extends StatelessWidget {
-  final List<_Stat> stats;
-
-  const _IndicatorRow({required this.stats});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final width = constraints.maxWidth;
-          final columns = width > 600 ? 4 : 2;
-          final itemWidth = (width - (columns - 1) * 12) / columns;
-
-          return Wrap(
-            spacing: 12,
-            runSpacing: 12,
-            children: stats
-                .map((stat) => SizedBox(width: itemWidth, child: stat))
-                .toList(),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _Spacer extends StatelessWidget {
-  const _Spacer();
-  @override
-  Widget build(BuildContext context) => const SizedBox(height: 12);
 }

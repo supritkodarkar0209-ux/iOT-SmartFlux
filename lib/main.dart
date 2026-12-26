@@ -6,8 +6,13 @@ import 'repositories/api_energy_repository.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
 
+  const apiBaseUrl = String.fromEnvironment(
+    'SMARTFLUX_API_URL',
+    defaultValue: 'http://192.168.238.144',
+  );
+
   final repository = ApiEnergyRepository(
-    baseUrl: 'http://10.181.31.144',
+    baseUrl: apiBaseUrl,
   );
 
   runApp(

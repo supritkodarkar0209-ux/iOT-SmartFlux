@@ -1,4 +1,3 @@
-
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -6,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../core/enums/app_enums.dart';
 import '../models/energy_models.dart';
 import '../repositories/energy_repository.dart';
+import '../services/api_service.dart';
 
 class AppProvider extends ChangeNotifier {
   final EnergyRepository repository;
@@ -17,6 +17,7 @@ class AppProvider extends ChangeNotifier {
   List<LoadModel> loads = const [];
   List<AlertModel> alerts = const [];
   List<OptimizationEvent> optimizationEvents = const [];
+  DateTime? lastUpdated;
 
   bool busy = false;
   String? error;
@@ -27,6 +28,7 @@ class AppProvider extends ChangeNotifier {
     _subscriptions.add(
       repository.watchSnapshot().listen((value) {
         snapshot = value;
+        lastUpdated = DateTime.now();
         notifyListeners();
       }),
     );
@@ -65,6 +67,21 @@ class AppProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void clearError() {
+    if (error == null) return;
+    error = null;
+    notifyListeners();
+  }
+
+  Future<void> refresh() async {
+    try {
+      await repository.refresh();
+    } catch (e) {
+      error = e is ApiException ? e.message : 'Unable to refresh data.';
+      notifyListeners();
+    }
+  }
+
   Future<bool> controlLoad(LoadModel load, bool state) async {
     busy = true;
     error = null;
@@ -75,13 +92,75 @@ class AppProvider extends ChangeNotifier {
 
       if (result == CommandStatus.failed ||
           result == CommandStatus.timeout) {
-        error = 'The command could not be completed.';
+        error = 'The command for ${load.name} could not be completed.';
       }
 
       return result == CommandStatus.executed ||
           result == CommandStatus.acknowledged;
+    } on ApiException catch (e) {
+      error = e.message;
+      return false;
     } catch (_) {
-      error = 'Unable to reach the ESP32. Check the connection.';
+      error = 'Unable to reach SmartFlux. Check the connection.';
+      return false;
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> saveRoomChanges({
+    required String roomId,
+    required String name,
+    required String type,
+    required List<LoadDraft> loadDrafts,
+  }) async {
+    busy = true;
+    error = null;
+    notifyListeners();
+
+    try {
+      final roomOk = await repository.updateRoom(
+        roomId,
+        name: name.trim(),
+        type: type.trim(),
+      );
+      if (!roomOk) {
+        error = 'Could not save room changes.';
+        return false;
+      }
+
+      for (final draft in loadDrafts) {
+        if (draft.deleted) {
+          if (draft.existingId != null) {
+            await repository.deleteLoad(draft.existingId!);
+          }
+          continue;
+        }
+        if (draft.existingId == null) {
+          await repository.addLoad(
+            roomId,
+            name: draft.name.trim(),
+            category: draft.category,
+            essential: draft.essential,
+            controllable: draft.controllable,
+          );
+        } else {
+          await repository.updateLoad(
+            draft.existingId!,
+            name: draft.name.trim(),
+            category: draft.category,
+            essential: draft.essential,
+            controllable: draft.controllable,
+          );
+        }
+      }
+      return true;
+    } on ApiException catch (e) {
+      error = e.message;
+      return false;
+    } catch (_) {
+      error = 'Could not save room and appliance changes.';
       return false;
     } finally {
       busy = false;
@@ -104,7 +183,6 @@ class AppProvider extends ChangeNotifier {
     } catch (_) {
       error = 'Unable to update alerts.';
     }
-
     notifyListeners();
   }
 
@@ -113,7 +191,6 @@ class AppProvider extends ChangeNotifier {
     for (final subscription in _subscriptions) {
       subscription.cancel();
     }
-
     super.dispose();
   }
 }
