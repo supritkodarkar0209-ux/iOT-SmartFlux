@@ -1,0 +1,627 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_ADS1X15.h>
+#include <math.h>
+#include <LiquidCrystal_I2C.h>
+
+// =====================================================
+// 1. WIFI SETTINGS (retained from the supplied sketch)
+// =====================================================
+const char* ssid = "ACT-ai_102740133155";
+const char* password = "Flatmates@(20)";
+WebServer server(80);
+
+// =====================================================
+// 2. ROOM 1-3 ESP32 PINS (preserved from your 4-room map)
+// =====================================================
+const int VOLTAGE_PIN_1 = 34;
+const int CURRENT_PIN_1 = 36;
+const int RELAY_PIN_1 = 25;
+
+const int VOLTAGE_PIN_2 = 32;
+const int CURRENT_PIN_2 = 39;
+const int RELAY_PIN_2 = 26;
+
+const int VOLTAGE_PIN_3 = 35;
+const int CURRENT_PIN_3 = 33;
+const int RELAY_PIN_3_LED = 27;
+const int RELAY_PIN_3_MOTOR = 14;
+
+// Room 4 relay remains on ESP32. Room 4 analog sensors use ADS1115.
+const int RELAY_PIN_4_LED = 18;
+
+// ADS1115 I2C connections: SDA=21, SCL=22, ADDR=GND -> 0x48
+Adafruit_ADS1115 ads;
+const uint8_t ADS_ADDRESS = 0x48;
+// 16x2 I2C LCD
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+unsigned long lastLcdUpdate = 0;
+const unsigned long LCD_INTERVAL_MS = 3000;
+
+int lcdScreen = 0;
+
+// Accumulated energy in kWh
+double totalEnergyKWh = 0.0;
+unsigned long lastEnergyUpdate = 0;
+const uint8_t ROOM4_VOLTAGE_CHANNEL = 0; // A0
+const uint8_t ROOM4_CURRENT_CHANNEL = 1; // A1
+bool adsReady = false;
+
+// =====================================================
+// 3. SENSOR CALIBRATION
+// =====================================================
+// Keep original room 1-3 voltage multiplier from the integrated sketch.
+const float VOLTAGE_MULTIPLIER_1 = 5.47;
+const float VOLTAGE_MULTIPLIER_2 = 5.47;
+const float VOLTAGE_MULTIPLIER_3 = 5.47;
+
+// Room 4: common 0-25V sensor has onboard 5:1 divider;
+// external 10k/10k divider halves its output -> total multiplier 10.
+const float ROOM4_VOLTAGE_MULTIPLIER = 5.47;
+
+// Retain supplied sketch's 10k top / 1.2k bottom divider model
+// for Room 1-3 current channels.
+const float R_TOP_OLD = 10000.0;
+const float R_BOTTOM_OLD = 1200.0;
+const float DIVIDER_RATIO_OLD = R_BOTTOM_OLD / (R_TOP_OLD + R_BOTTOM_OLD);
+
+// Room 4 ACS712 20A: nominal sensitivity 100mV/A.
+// This assumes its external divider is also 10k top + 1.2k bottom.
+// If Room 4 divider resistor values differ, change these two values.
+const float ROOM4_R_TOP = 10000.0;
+const float ROOM4_R_BOTTOM = 1200.0;
+const float ROOM4_DIVIDER_RATIO = ROOM4_R_BOTTOM / (ROOM4_R_TOP + ROOM4_R_BOTTOM);
+const float ACS712_SENSITIVITY_R1_R3 = 0.066; // retain supplied sketch setting
+const float ACS712_SENSITIVITY_R4 = 0.066;   // ACS712-20A nominal sensitivity
+
+const float CURRENT_ZERO_THRESHOLD_1 = 0.30;
+const float CURRENT_ZERO_THRESHOLD_2 = 0.10;
+const float CURRENT_ZERO_THRESHOLD_3 = 0.10;
+const float CURRENT_ZERO_THRESHOLD_4 = 0.02; // retain supplied sketch deadband
+
+// =====================================================
+// 4. ROOM STATES AND BASELINES
+// =====================================================
+// Active-LOW relay modules: LOW=ON, HIGH=OFF.
+bool room1On = false;
+bool room2On = false;
+bool room3LedOn = false;
+bool room3MotorOn = false;
+bool room4LedOn = false;
+
+float zeroSensorVoltage1 = 0.0;
+float zeroSensorVoltage2 = 0.0;
+float zeroSensorVoltage3 = 0.0;
+float zeroSensorVoltage4 = 0.0;
+bool baselineReady = false;
+
+float measuredVoltage1 = 0.0;
+float measuredVoltage2 = 0.0;
+float measuredVoltage3 = 0.0;
+float measuredVoltage4 = 0.0;
+float currentAmps1 = 0.0;
+float currentAmps2 = 0.0;
+float currentAmps3 = 0.0;
+float currentAmps4 = 0.0;
+
+unsigned long lastSensorRead = 0;
+const unsigned long SENSOR_INTERVAL_MS = 500;
+
+// =====================================================
+// 5. COMMON HELPERS
+// =====================================================
+void addCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+  server.sendHeader("Cache-Control", "no-store");
+}
+
+float readEsp32AdcVoltage(int pin, int samples = 100) {
+  uint64_t total = 0;
+  for (int i = 0; i < samples; i++) {
+    total += analogReadMilliVolts(pin);
+    delayMicroseconds(500);
+  }
+  return (total / (float)samples) / 1000.0;
+}
+
+float readAdsVoltage(uint8_t channel, int samples = 40) {
+  if (!adsReady) return 0.0;
+  int64_t total = 0;
+  for (int i = 0; i < samples; i++) {
+    total += ads.readADC_SingleEnded(channel);
+  }
+  float averageRaw = total / (float)samples;
+  // GAIN_ONE = +/-4.096V, 125 microvolts per bit.
+  return averageRaw * 4.096 / 32768.0;
+}
+// Remove small voltage readings caused by ADC noise.
+float removeVoltageNoise(float voltage) {
+  if (fabsf(voltage) < 1.0f) {
+    return 0.0f;
+  }
+
+  return voltage;
+}
+
+float readRoomCurrentEsp32(int pin, float zeroSensorV,
+                           float dividerRatio, float sensitivity,
+                           float threshold) {
+  float gpioV = readEsp32AdcVoltage(pin, 200);
+  float sensorOutV = gpioV / dividerRatio;
+  float amps = fabs(zeroSensorV - sensorOutV) / sensitivity;
+  if (amps < threshold) amps = 0.0;
+  return amps;
+}
+
+float readRoom4Current() {
+  if (!adsReady || !room4LedOn) return 0.0;
+  float adcV = readAdsVoltage(ROOM4_CURRENT_CHANNEL, 60);
+  float sensorOutV = adcV / ROOM4_DIVIDER_RATIO;
+  float amps = fabs(zeroSensorVoltage4 - sensorOutV) / ACS712_SENSITIVITY_R4;
+  if (amps < CURRENT_ZERO_THRESHOLD_4) amps = 0.0;
+  return amps;
+}
+
+void calibrateCurrentZero() {
+  Serial.println();
+  Serial.println("=== CURRENT ZERO CALIBRATION ===");
+  Serial.println("Keep ALL room loads OFF. Keep ACS712 modules powered.");
+  delay(1200);
+
+  zeroSensorVoltage1 = readEsp32AdcVoltage(CURRENT_PIN_1, 500) / DIVIDER_RATIO_OLD;
+  zeroSensorVoltage2 = readEsp32AdcVoltage(CURRENT_PIN_2, 500) / DIVIDER_RATIO_OLD;
+  zeroSensorVoltage3 = readEsp32AdcVoltage(CURRENT_PIN_3, 500) / DIVIDER_RATIO_OLD;
+
+  if (adsReady) {
+    zeroSensorVoltage4 = readAdsVoltage(ROOM4_CURRENT_CHANNEL, 200) / ROOM4_DIVIDER_RATIO;
+  } else {
+    zeroSensorVoltage4 = 0.0;
+  }
+
+  baselineReady = true;
+  Serial.printf("Room 1 ACS zero: %.4f V\n", zeroSensorVoltage1);
+  Serial.printf("Room 2 ACS zero: %.4f V\n", zeroSensorVoltage2);
+  Serial.printf("Room 3 ACS zero: %.4f V\n", zeroSensorVoltage3);
+  if (adsReady) Serial.printf("Room 4 ACS zero: %.4f V\n", zeroSensorVoltage4);
+  Serial.println("===============================");
+}
+
+// =====================================================
+// 6. ROOM VOLTAGE AND CURRENT UPDATES
+// =====================================================
+void readAllSensors() {
+  // Read Room 1-3 DC voltage sensors
+  measuredVoltage1 = readEsp32AdcVoltage(VOLTAGE_PIN_1, 50) * VOLTAGE_MULTIPLIER_1;
+  measuredVoltage2 = readEsp32AdcVoltage(VOLTAGE_PIN_2, 50) * VOLTAGE_MULTIPLIER_2;
+  measuredVoltage3 = readEsp32AdcVoltage(VOLTAGE_PIN_3, 50) * VOLTAGE_MULTIPLIER_3;
+
+  // Read Room 4 DC voltage sensor through ADS1115
+  measuredVoltage4 = adsReady
+      ? readAdsVoltage(ROOM4_VOLTAGE_CHANNEL, 60) * ROOM4_VOLTAGE_MULTIPLIER
+      : 0.0;
+
+  // Remove small ADC noise from all four voltage readings
+  measuredVoltage1 = removeVoltageNoise(measuredVoltage1);
+  measuredVoltage2 = removeVoltageNoise(measuredVoltage2);
+  measuredVoltage3 = removeVoltageNoise(measuredVoltage3);
+  measuredVoltage4 = removeVoltageNoise(measuredVoltage4);
+
+  // Existing current measurement logic continues below...
+  if (!baselineReady) {
+    currentAmps1 = currentAmps2 = currentAmps3 = currentAmps4 = 0.0;
+    return;
+  }
+
+  // Dashboard rule: OFF room = 0 A; ON room = measured current.
+  currentAmps1 = room1On
+      ? readRoomCurrentEsp32(CURRENT_PIN_1, zeroSensorVoltage1,
+                            DIVIDER_RATIO_OLD, ACS712_SENSITIVITY_R1_R3,
+                            CURRENT_ZERO_THRESHOLD_1)
+      : 0.0;
+
+  currentAmps2 = room2On
+      ? readRoomCurrentEsp32(CURRENT_PIN_2, zeroSensorVoltage2,
+                            DIVIDER_RATIO_OLD, ACS712_SENSITIVITY_R1_R3,
+                            CURRENT_ZERO_THRESHOLD_2)
+      : 0.0;
+
+  // Room 3 has one ACS712 before its LED/motor split, so it measures combined current.
+  currentAmps3 = (room3LedOn || room3MotorOn)
+      ? readRoomCurrentEsp32(CURRENT_PIN_3, zeroSensorVoltage3,
+                            DIVIDER_RATIO_OLD, ACS712_SENSITIVITY_R1_R3,
+                            CURRENT_ZERO_THRESHOLD_3)
+      : 0.0;
+
+  currentAmps4 = room4LedOn ? readRoom4Current() : 0.0;
+}
+
+// =====================================================
+// 7. RELAY CONTROL
+// =====================================================
+void setRoom1(bool on) {
+  room1On = on;
+  digitalWrite(RELAY_PIN_1, on ? LOW : HIGH);
+  Serial.printf("Room 1: %s\n", on ? "ON" : "OFF");
+}
+void setRoom2(bool on) {
+  room2On = on;
+  digitalWrite(RELAY_PIN_2, on ? LOW : HIGH);
+  Serial.printf("Room 2: %s\n", on ? "ON" : "OFF");
+}
+void setRoom3Led(bool on) {
+  room3LedOn = on;
+  digitalWrite(RELAY_PIN_3_LED, on ? LOW : HIGH);
+  Serial.printf("Room 3 LED: %s\n", on ? "ON" : "OFF");
+}
+void setRoom3Motor(bool on) {
+  room3MotorOn = on;
+  digitalWrite(RELAY_PIN_3_MOTOR, on ? LOW : HIGH);
+  Serial.printf("Room 3 motor: %s\n", on ? "ON" : "OFF");
+}
+void setRoom4Led(bool on) {
+  room4LedOn = on;
+  digitalWrite(RELAY_PIN_4_LED, on ? LOW : HIGH);
+  Serial.printf("Room 4 LED: %s\n", on ? "ON" : "OFF");
+}
+
+// =====================================================
+// 8. SERIAL CONTROLS (same command map as prior 4-room sketch)
+// =====================================================
+void handleSerialControls() {
+  while (Serial.available() > 0) {
+    char key = Serial.read();
+    if (key == '1') setRoom1(false);
+    else if (key == '2') setRoom1(true);
+    else if (key == '3') setRoom2(false);
+    else if (key == '4') setRoom2(true);
+    else if (key == '5') setRoom3Led(false);
+    else if (key == '6') setRoom3Led(true);
+    else if (key == '7') setRoom3Motor(false);
+    else if (key == '8') setRoom3Motor(true);
+    else if (key == '9') setRoom4Led(false);
+    else if (key == '0') setRoom4Led(true);
+  }
+}
+
+// =====================================================
+// 9. DASHBOARD STATUS API
+// =====================================================
+void handleStatus() {
+  readAllSensors();
+  String json = "{";
+  json += "\"status\":\"online\",";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
+
+  json += "\"room1Voltage\":" + String(measuredVoltage1, 2) + ",";
+  json += "\"room1Current\":" + String(currentAmps1, 3) + ",";
+  json += "\"room1Relay\":\"" + String(room1On ? "ON" : "OFF") + "\",";
+
+  json += "\"room2Voltage\":" + String(measuredVoltage2, 2) + ",";
+  json += "\"room2Current\":" + String(currentAmps2, 3) + ",";
+  json += "\"room2Relay\":\"" + String(room2On ? "ON" : "OFF") + "\",";
+
+  json += "\"room3Voltage\":" + String(measuredVoltage3, 2) + ",";
+  json += "\"room3Current\":" + String(currentAmps3, 3) + ",";
+  json += "\"room3LedRelay\":\"" + String(room3LedOn ? "ON" : "OFF") + "\",";
+  json += "\"room3MotorRelay\":\"" + String(room3MotorOn ? "ON" : "OFF") + "\",";
+
+  json += "\"room4Voltage\":" + String(measuredVoltage4, 2) + ",";
+  json += "\"room4Current\":" + String(currentAmps4, 3) + ",";
+  json += "\"room4LedRelay\":\"" + String(room4LedOn ? "ON" : "OFF") + "\",";
+  json += "\"ads1115\":\"" + String(adsReady ? "online" : "offline") + "\"";
+  json += "}";
+
+  addCorsHeaders();
+  server.send(200, "application/json", json);
+}
+
+// Generic state handler helper
+bool getRequestedState(bool &turnOn) {
+  if (!server.hasArg("state")) return false;
+  String state = server.arg("state");
+  state.toLowerCase();
+  if (state == "on") { turnOn = true; return true; }
+  if (state == "off") { turnOn = false; return true; }
+  return false;
+}
+
+void sendBadState() {
+  addCorsHeaders();
+  server.send(400, "application/json", "{\"success\":false,\"message\":\"Use ?state=on or ?state=off\"}");
+}
+
+void handleRoom1Api() {
+  bool on;
+  if (!getRequestedState(on)) { sendBadState(); return; }
+  setRoom1(on); addCorsHeaders();
+  server.send(200, "application/json", String("{\"success\":true,\"room1Relay\":\"") + (on ? "ON" : "OFF") + "\"}");
+}
+void handleRoom2Api() {
+  bool on;
+  if (!getRequestedState(on)) { sendBadState(); return; }
+  setRoom2(on); addCorsHeaders();
+  server.send(200, "application/json", String("{\"success\":true,\"room2Relay\":\"") + (on ? "ON" : "OFF") + "\"}");
+}
+void handleRoom3LedApi() {
+  bool on;
+  if (!getRequestedState(on)) { sendBadState(); return; }
+  setRoom3Led(on); addCorsHeaders();
+  server.send(200, "application/json", String("{\"success\":true,\"room3LedRelay\":\"") + (on ? "ON" : "OFF") + "\"}");
+}
+void handleRoom3MotorApi() {
+  bool on;
+  if (!getRequestedState(on)) { sendBadState(); return; }
+  setRoom3Motor(on); addCorsHeaders();
+  server.send(200, "application/json", String("{\"success\":true,\"room3MotorRelay\":\"") + (on ? "ON" : "OFF") + "\"}");
+}
+void handleRoom4LedApi() {
+  bool on;
+  if (!getRequestedState(on)) { sendBadState(); return; }
+  setRoom4Led(on); addCorsHeaders();
+  server.send(200, "application/json", String("{\"success\":true,\"room4LedRelay\":\"") + (on ? "ON" : "OFF") + "\"}");
+}
+
+void handleOptions() {
+  addCorsHeaders();
+  server.send(204, "text/plain", "");
+}
+
+// =====================================================
+// 10. SERIAL DIAGNOSTICS
+// =====================================================
+void printDiagnostics() {
+  readAllSensors();
+  Serial.println("\n========== SMARTFLUX ==========");
+  Serial.printf("Room 1 | Voltage: %.2f V | Current: %.3f A | Relay: %s\n", measuredVoltage1, currentAmps1, room1On ? "ON" : "OFF");
+  Serial.printf("Room 2 | Voltage: %.2f V | Current: %.3f A | Relay: %s\n", measuredVoltage2, currentAmps2, room2On ? "ON" : "OFF");
+  Serial.printf("Room 3 | Voltage: %.2f V | Current: %.3f A | LED: %s | Motor: %s\n", measuredVoltage3, currentAmps3, room3LedOn ? "ON" : "OFF", room3MotorOn ? "ON" : "OFF");
+  Serial.printf("Room 4 | Voltage: %.2f V | Current: %.3f A | LED: %s | ADS: %s\n", measuredVoltage4, currentAmps4, room4LedOn ? "ON" : "OFF", adsReady ? "OK" : "NOT DETECTED");
+  Serial.println("===============================");
+}
+
+
+// =====================================================
+// 10A. ENERGY CALCULATION
+// =====================================================
+void updateEnergyAccumulator() {
+
+  unsigned long now = millis();
+
+  if (lastEnergyUpdate == 0) {
+    lastEnergyUpdate = now;
+    return;
+  }
+
+  unsigned long elapsedMs = now - lastEnergyUpdate;
+  lastEnergyUpdate = now;
+
+  float power1 = measuredVoltage1 * currentAmps1;
+  float power2 = measuredVoltage2 * currentAmps2;
+  float power3 = measuredVoltage3 * currentAmps3;
+  float power4 = measuredVoltage4 * currentAmps4;
+
+  float totalPowerW = power1 + power2 + power3 + power4;
+
+  totalEnergyKWh +=
+      ((double)totalPowerW * elapsedMs) / 3600000000.0;
+}
+
+
+// =====================================================
+// 10B. LCD DISPLAY
+// =====================================================
+void updateLcdDisplay() {
+
+  unsigned long now = millis();
+
+  if (now - lastLcdUpdate < LCD_INTERVAL_MS) {
+    return;
+  }
+
+  lastLcdUpdate = now;
+
+  lcd.clear();
+
+  if (lcdScreen == 0) {
+
+    lcd.setCursor(0, 0);
+    lcd.print("WELCOME TO");
+
+    lcd.setCursor(0, 1);
+    lcd.print("SMARTFLUX");
+
+  }
+
+  else if (lcdScreen >= 1 && lcdScreen <= 4) {
+
+    float voltage = 0;
+    float current = 0;
+
+    if (lcdScreen == 1) {
+      voltage = measuredVoltage1;
+      current = currentAmps1;
+    }
+    else if (lcdScreen == 2) {
+      voltage = measuredVoltage2;
+      current = currentAmps2;
+    }
+    else if (lcdScreen == 3) {
+      voltage = measuredVoltage3;
+      current = currentAmps3;
+    }
+    else if (lcdScreen == 4) {
+      voltage = measuredVoltage4;
+      current = currentAmps4;
+    }
+
+    lcd.setCursor(0, 0);
+    lcd.print("R");
+    lcd.print(lcdScreen);
+    lcd.print(" V:");
+    lcd.print(voltage, 2);
+    lcd.print("V");
+
+    lcd.setCursor(0, 1);
+    lcd.print("R");
+    lcd.print(lcdScreen);
+    lcd.print(" I:");
+    lcd.print(current, 3);
+    lcd.print("A");
+
+  }
+
+  else if (lcdScreen == 5) {
+
+    float totalPowerW =
+        (measuredVoltage1 * currentAmps1) +
+        (measuredVoltage2 * currentAmps2) +
+        (measuredVoltage3 * currentAmps3) +
+        (measuredVoltage4 * currentAmps4);
+
+    lcd.setCursor(0, 0);
+    lcd.print("POWER:");
+    lcd.print(totalPowerW, 2);
+    lcd.print("W");
+
+    lcd.setCursor(0, 1);
+    lcd.print("E:");
+    lcd.print(totalEnergyKWh, 6);
+    lcd.print("kWh");
+
+  }
+
+  lcdScreen++;
+
+  if (lcdScreen > 5) {
+    lcdScreen = 1;
+  }
+}
+
+// =====================================================
+// 11. SETUP
+// =====================================================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  // Initialize all relays OFF (active LOW).
+  pinMode(RELAY_PIN_1, OUTPUT);
+  pinMode(RELAY_PIN_2, OUTPUT);
+  pinMode(RELAY_PIN_3_LED, OUTPUT);
+  pinMode(RELAY_PIN_3_MOTOR, OUTPUT);
+  pinMode(RELAY_PIN_4_LED, OUTPUT);
+  digitalWrite(RELAY_PIN_1, HIGH);
+  digitalWrite(RELAY_PIN_2, HIGH);
+  digitalWrite(RELAY_PIN_3_LED, HIGH);
+  digitalWrite(RELAY_PIN_3_MOTOR, HIGH);
+  digitalWrite(RELAY_PIN_4_LED, HIGH);
+
+  room1On = room2On = room3LedOn = room3MotorOn = room4LedOn = false;
+
+  // ESP32 ADC1 channels only for Rooms 1-3; no Room 4 ADC2 reads.
+  analogReadResolution(12);
+  analogSetPinAttenuation(VOLTAGE_PIN_1, ADC_11db);
+  analogSetPinAttenuation(VOLTAGE_PIN_2, ADC_11db);
+  analogSetPinAttenuation(VOLTAGE_PIN_3, ADC_11db);
+  analogSetPinAttenuation(CURRENT_PIN_1, ADC_11db);
+  analogSetPinAttenuation(CURRENT_PIN_2, ADC_11db);
+  analogSetPinAttenuation(CURRENT_PIN_3, ADC_11db);
+
+  // Initialize ADS1115 on GPIO21/22.
+  Wire.begin(21, 22);
+  adsReady = ads.begin(ADS_ADDRESS);
+  if (adsReady) {
+    ads.setGain(GAIN_ONE); // +/-4.096V range; input must remain <= 3.3V
+    ads.setDataRate(RATE_ADS1115_128SPS);
+    Serial.println("ADS1115 detected at 0x48.");
+  } else {
+    Serial.println("WARNING: ADS1115 not detected. Room 4 analog readings unavailable.");
+  }
+
+  // Initialize 16x2 LCD
+lcd.init();
+lcd.backlight();
+lcd.clear();
+
+lcd.setCursor(0, 0);
+lcd.print("WELCOME TO");
+
+lcd.setCursor(0, 1);
+lcd.print("SMARTFLUX");
+
+  Serial.println("\nSMARTFLUX FOUR-ROOM STARTING");
+  Serial.println("Serial controls:");
+  Serial.println("1=R1 OFF, 2=R1 ON");
+  Serial.println("3=R2 OFF, 4=R2 ON");
+  Serial.println("5=R3 LED OFF, 6=R3 LED ON");
+  Serial.println("7=R3 motor OFF, 8=R3 motor ON");
+  Serial.println("9=R4 LED OFF, 0=R4 LED ON");
+
+  // Connect to Wi-Fi with timeout so serial control still works if Wi-Fi is unavailable.
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to Wi-Fi");
+  unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 20000) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Wi-Fi connected. ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("Wi-Fi unavailable; serial controls remain available.");
+  }
+
+  // All loads are initialized OFF above. Keep sensor modules powered during calibration.
+  calibrateCurrentZero();
+
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/status", HTTP_OPTIONS, handleOptions);
+
+  server.on("/api/relay1", HTTP_GET, handleRoom1Api);
+  server.on("/api/relay1", HTTP_OPTIONS, handleOptions);
+  server.on("/api/relay2", HTTP_GET, handleRoom2Api);
+  server.on("/api/relay2", HTTP_OPTIONS, handleOptions);
+  server.on("/api/room3/led", HTTP_GET, handleRoom3LedApi);
+  server.on("/api/room3/led", HTTP_OPTIONS, handleOptions);
+  server.on("/api/room3/motor", HTTP_GET, handleRoom3MotorApi);
+  server.on("/api/room3/motor", HTTP_OPTIONS, handleOptions);
+  server.on("/api/room4/led", HTTP_GET, handleRoom4LedApi);
+  server.on("/api/room4/led", HTTP_OPTIONS, handleOptions);
+
+  server.onNotFound([]() {
+    addCorsHeaders();
+    server.send(404, "application/json", "{\"error\":\"Not found\"}");
+  });
+  server.begin();
+  Serial.println("SmartFlux four-room API started on port 80.");
+}
+
+// =====================================================
+// 12. MAIN LOOP
+// =====================================================
+void loop() {
+
+  server.handleClient();
+  handleSerialControls();
+
+  if (millis() - lastSensorRead >= SENSOR_INTERVAL_MS) {
+
+    lastSensorRead = millis();
+
+    printDiagnostics();
+
+    updateEnergyAccumulator();
+  }
+
+  updateLcdDisplay();
+
+  server.handleClient();
+}
